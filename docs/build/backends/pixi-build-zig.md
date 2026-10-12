@@ -116,7 +116,7 @@ it explicitly if you need a specific version:
 
 ```toml
 [package.build-dependencies]
-zig = ">=0.15.0,<0.16"
+zig = ">=0.17.0,<0.18"
 ```
 
 ## Cross-compilation
@@ -292,7 +292,7 @@ allowed:
 
 ```toml
 [package.build.config]
-toolchain-package = "zig-upstream ==0.16.0"
+toolchain-package = "zig-upstream ==0.17.0"
 ```
 
 Note that a user-declared `zig` entry in `[package.build-dependencies]`
@@ -396,7 +396,7 @@ version = "0.3.0"
 backend = { name = "pixi-build-zig", version = "*" }
 
 [package.build-dependencies]
-zig = "0.16.*"
+zig = "0.17.*"
 
 [package.build.config]
 # `target` stays at its default (derived from the conda platform) so the

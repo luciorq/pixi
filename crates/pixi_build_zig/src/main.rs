@@ -306,7 +306,7 @@ mod tests {
                     "buildDependencies": {
                         "zig": {
                             "binary": {
-                                "version": "0.16.*"
+                                "version": "0.17.*"
                             }
                         }
                     }
@@ -362,7 +362,7 @@ mod tests {
             .generate_recipe(
                 &project_model,
                 &ZigBackendConfig {
-                    toolchain_package: Some("zig-upstream ==0.16.0".to_string()),
+                    toolchain_package: Some("zig-upstream ==0.17.0".to_string()),
                     ..Default::default()
                 },
                 PathBuf::from("."),
@@ -386,7 +386,7 @@ mod tests {
             .filter_map(|item| item.as_value().and_then(|v| v.as_concrete()))
             .map(|spec| spec.0.to_string())
             .collect();
-        assert_eq!(build_specs, vec!["zig-upstream ==0.16.0".to_string()]);
+        assert_eq!(build_specs, vec!["zig-upstream ==0.17.0".to_string()]);
     }
 
     #[tokio::test]

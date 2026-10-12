@@ -118,7 +118,7 @@ pub struct ZigBackendConfig {
     /// at another package — e.g. one that repackages the official
     /// ziglang.org binaries without conda-forge's patches — to build with a
     /// different toolchain; it must put a `zig` executable on `PATH`. A
-    /// version constraint is allowed (`"zig-upstream ==0.16.0"`).
+    /// version constraint is allowed (`"zig-upstream ==0.17.0"`).
     pub toolchain_package: Option<String>,
     /// Share zig's *global* cache (compiled build-system maker/configurer,
     /// compiler_rt, libc stubs — content-addressed, safe to share) across
@@ -213,14 +213,14 @@ mod tests {
             "windows-abi": "msvc",
             "macos-deployment-target": "11.0",
             "standard-options": true,
-            "toolchain-package": "zig-upstream ==0.16.0",
+            "toolchain-package": "zig-upstream ==0.17.0",
             "shared-global-cache": false,
         });
         let config = serde_json::from_value::<ZigBackendConfig>(json_data).unwrap();
         assert_eq!(config.optimize, Some(ZigOptimize::ReleaseSafe));
         assert_eq!(
             config.toolchain_package.as_deref(),
-            Some("zig-upstream ==0.16.0")
+            Some("zig-upstream ==0.17.0")
         );
         assert_eq!(config.shared_global_cache, Some(false));
         assert_eq!(config.windows_abi, Some(WindowsAbi::Msvc));
