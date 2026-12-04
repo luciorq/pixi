@@ -33,6 +33,9 @@ The backend automatically generates conda packages from Zig projects by:
   otherwise
 - **Conda host dependencies**: passes `--search-prefix` so headers and
   libraries from host dependencies resolve
+- **Build log verbosity**: no extra flags by default; `pixi -vv` adds
+  `--summary all` (the step tree) and `pixi -vvv` also adds `--verbose`
+  (every command zig runs)
 - **Zig C toolchain everywhere**: exports `CC="zig cc ..."`,
   `CXX="zig c++ ..."`, `AR="zig ar"` and `RANLIB="zig ranlib"` so build steps
   that spawn external tools compile and link with zig for the same target
@@ -323,7 +326,11 @@ is equivalent.
 - **Target Merge Behavior**: `Overwrite` — platform-specific arguments completely replace base arguments
 
 Additional command-line arguments appended to the `zig build` command after
-the arguments the backend derives itself.
+the arguments the backend derives itself. Each entry reaches `zig build` as
+exactly one argument, quoted for the build script's shell: spaces and shell
+syntax stay literal, while environment variable references (`$PREFIX` in
+bash, `%PREFIX%` in cmd.exe) still expand. A line break in an entry is an
+error on Windows.
 
 ```toml
 [package.build.config]
@@ -446,16 +453,19 @@ prefer vendoring for reproducibility.
 ## Limitations
 
 - **conda-forge zig patches.** The conda-forge `zig` package is built from
-  source with patches that change what the compiler emits. Two matter for
-  packages: on linux every dynamically linked binary gets extra glibc
-  `NEEDED` entries (`libm`, `libresolv`, `libpthread`, `libdl`, `librt`,
-  `libutil`; harmless), and `zig c++` prefers a *shared* libc++ over its
-  bundled static one whenever a `libc++.so*`/`libc++*.dylib` is present in
-  the build prefix. The latter silently gives C++ artifacts a runtime
-  dependency on `libcxx` that the package does not declare. The backend
-  prints a warning at build time when it detects this on a native build;
-  declare `libcxx` as a host dependency (its run-exports cover the runtime)
-  or keep it out of build dependencies. To build with the unpatched
+  source with patches that change what the compiler emits. The one that
+  matters for packages: on macOS, `zig c++` prefers a *shared* libc++ over
+  its bundled static one when a `libc++*.dylib` sits next to zig's lib
+  directory and `ZIG_LIBCXX=shared` is set (the conda activation sets it
+  inside rattler-build). Before zig 0.17.1 build 1 this also applied to
+  `libc++.so*` on linux, and every dynamically linked linux binary gained
+  extra glibc `NEEDED` entries (`libm`, `libresolv`, `libdl`, `librt`,
+  `libutil`); both are gone. A shared libc++ silently gives C++ artifacts a runtime
+  dependency on `libcxx` that the package does not declare. On native
+  macOS builds the backend prints a warning at build time when
+  `ZIG_LIBCXX=shared` and a libc++ dylib is in the build prefix; declare
+  `libcxx` as a host dependency (its run-exports cover the runtime), keep
+  it out of build dependencies, or set `env = { ZIG_LIBCXX = "static" }`. To build with the unpatched
   upstream compiler, see `toolchain-package`.
 - **zig 0.17 build system.** `zig build` now compiles its maker and
   configurer from `lib/zig/compiler` into the global cache on first use, so

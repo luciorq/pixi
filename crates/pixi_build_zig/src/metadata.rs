@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use miette::Diagnostic;
 use pixi_build_backend::generated_recipe::MetadataProvider;
-use rattler_conda_types::Version;
+use rattler_conda_types::VersionWithSource;
 use thiserror::Error;
 
 #[derive(Debug, Error, Diagnostic)]
@@ -207,7 +207,7 @@ impl MetadataProvider for ZonMetadataProvider {
         Ok(self.metadata()?.name.clone())
     }
 
-    fn version(&mut self) -> Result<Option<Version>, Self::Error> {
+    fn version(&mut self) -> Result<Option<VersionWithSource>, Self::Error> {
         let path = self.zon_path.clone();
         match &self.metadata()?.version {
             None => Ok(None),

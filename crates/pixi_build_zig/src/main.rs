@@ -1,3 +1,6 @@
+// This crate is an edge of the error handling, where errors become `miette::Report`s.
+#![allow(clippy::disallowed_types, clippy::disallowed_macros)]
+
 mod build_script;
 mod config;
 mod metadata;
@@ -13,7 +16,9 @@ use pixi_build_backend::{
     tools::BackendIdentifier,
     variants::NormalizedKey,
 };
-use rattler_build_recipe::stage0::{BinaryRelocation, Item, Script, SerializableMatchSpec, Value};
+use rattler_build_recipe::stage0::{
+    BinaryRelocation, Item, Script, SerializableMatchSpec, SingleOutputRecipe, Value,
+};
 use rattler_conda_types::{ChannelUrl, Subdir};
 use std::collections::HashSet;
 use std::{
@@ -29,12 +34,34 @@ fn build_subdir() -> Subdir {
     Subdir::current().unwrap_or(Subdir::NoArch)
 }
 
+/// Maps the backend's `-v`-style build tool flag (pixi #7573) to `zig
+/// build` flags: `-v` (`pixi -vv`) prints the step tree, `-vv` (`pixi
+/// -vvv`) also prints every command zig runs.
+fn zig_verbosity_flags(flag: Option<&str>) -> Vec<&'static str> {
+    match flag {
+        None => vec![],
+        Some("-v") => vec!["--summary", "all"],
+        Some(_) => vec!["--summary", "all", "--verbose"],
+    }
+}
+
+/// Whether the build script probes for a shared libc++ that conda-forge's
+/// zig would link instead of its bundled static one. Since zig 0.17.1
+/// build 1 the feedstock's probe is darwin-only, opt-in via
+/// `ZIG_LIBCXX=shared` (its activation sets it under `CONDA_BUILD`), and
+/// only accepts a dylib of the target's arch. The dylib sits in the build
+/// prefix, so only native macOS builds can hit it.
+fn warns_shared_libcxx(host_platform: Subdir, build_platform: Subdir) -> bool {
+    host_platform == build_platform && host_platform.is_osx()
+}
+
 #[derive(Default, Clone)]
 pub struct ZigGenerator {}
 
 #[async_trait::async_trait]
 impl GenerateRecipe for ZigGenerator {
     type Config = ZigBackendConfig;
+    type Recipe = SingleOutputRecipe;
 
     async fn generate_recipe(
         &self,
@@ -133,12 +160,14 @@ impl GenerateRecipe for ZigGenerator {
             } else {
                 None
             },
-            // conda-forge's zig prefers a shared libc++ found next to its own
-            // lib dir over the bundled static one. That probe is only active
-            // when target and build arch match, i.e. native builds here.
-            warn_shared_libcxx: host_platform == build_subdir(),
+            warn_shared_libcxx: warns_shared_libcxx(host_platform, build_subdir()),
+            verbosity_flags: zig_verbosity_flags(
+                pixi_build_backend::cli::build_tool_verbosity_flag(),
+            ),
         }
-        .render();
+        .render()
+        .into_diagnostic()
+        .wrap_err("failed to render the zig build script")?;
 
         // Cross-compiling FOR macOS FROM a non-mac machine: rattler-build's
         // Mach-O post-processing shells out to install_name_tool/codesign,
@@ -421,47 +450,63 @@ mod tests {
         assert!(format!("{err:?}").contains("toolchain-package"));
     }
 
+    #[test]
+    fn test_zig_verbosity_flags() {
+        assert!(zig_verbosity_flags(None).is_empty());
+        assert_eq!(zig_verbosity_flags(Some("-v")), vec!["--summary", "all"]);
+        assert_eq!(
+            zig_verbosity_flags(Some("-vv")),
+            vec!["--summary", "all", "--verbose"]
+        );
+    }
+
+    #[test]
+    fn test_shared_libcxx_warning_only_on_native_macos() {
+        for (host, build, expected) in [
+            (Subdir::OsxArm64, Subdir::OsxArm64, true),
+            (Subdir::Osx64, Subdir::Osx64, true),
+            (Subdir::Osx64, Subdir::OsxArm64, false),
+            (Subdir::OsxArm64, Subdir::Linux64, false),
+            (Subdir::Linux64, Subdir::Linux64, false),
+            (Subdir::Win64, Subdir::Win64, false),
+        ] {
+            assert_eq!(
+                warns_shared_libcxx(host, build),
+                expected,
+                "host {host}, build {build}"
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn test_shared_libcxx_warning_only_on_native_builds() {
+    async fn test_shared_libcxx_warning_follows_build_machine() {
         let project_model = project_fixture!({
             "name": "foobar",
             "version": "0.1.0",
         });
 
-        for (platform, expected) in [
-            (build_subdir(), true),
-            (
-                if build_subdir() == Subdir::Linux64 {
-                    Subdir::LinuxAarch64
-                } else {
-                    Subdir::Linux64
-                },
-                false,
-            ),
-        ] {
-            let generated_recipe = ZigGenerator::default()
-                .generate_recipe(
-                    &project_model,
-                    &ZigBackendConfig::default(),
-                    PathBuf::from("."),
-                    platform,
-                    None,
-                    &HashSet::new(),
-                    vec![],
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .expect("Failed to generate recipe");
-            let content = script_content(&generated_recipe);
-            assert_eq!(
-                content.contains("shared libc++"),
-                expected,
-                "platform {platform}: libc++ warning presence"
-            );
-        }
+        let generated_recipe = ZigGenerator::default()
+            .generate_recipe(
+                &project_model,
+                &ZigBackendConfig::default(),
+                PathBuf::from("."),
+                build_subdir(),
+                None,
+                &HashSet::new(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to generate recipe");
+        assert_eq!(
+            script_content(&generated_recipe).contains("shared libc++"),
+            build_subdir().is_osx(),
+            "native build on {}: libc++ warning presence",
+            build_subdir()
+        );
     }
 
     #[tokio::test]

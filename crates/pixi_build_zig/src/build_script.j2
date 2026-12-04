@@ -50,21 +50,29 @@ SET "{{ key }}={{ value }}"
 {% endif %}
 {%- if warn_shared_libcxx and is_bash %}
 
-{#- conda-forge's zig is patched to prefer a shared libc++ found next to its
-    lib dir over the bundled static one (see the backend docs, Limitations). -#}
-for f in "$BUILD_PREFIX"/lib/libc++.so* "$BUILD_PREFIX"/lib/libc++.*dylib; do
-  if [ -e "$f" ]; then
-    echo "WARNING: shared libc++ found in the build prefix ($f): conda-forge's zig prefers it over its bundled static libc++, so C++ artifacts will depend on it at runtime without declaring it. Declare 'libcxx' as a host dependency or keep it out of build dependencies." >&2
-    break
-  fi
-done
+{#- conda-forge's zig (macOS, ZIG_LIBCXX=shared, set by its activation
+    inside rattler-build) links a same-arch libc++ dylib found next to its
+    lib dir instead of the bundled static one (see the backend docs,
+    Limitations). The variable is checked at run time so an explicit
+    override in the backend's `env` config silences the warning. -#}
+if [ "${ZIG_LIBCXX:-}" = "shared" ]; then
+  for f in "$BUILD_PREFIX"/lib/libc++.1.dylib "$BUILD_PREFIX"/lib/libc++.dylib; do
+    if [ -e "$f" ]; then
+      echo "WARNING: shared libc++ found in the build prefix ($f) and ZIG_LIBCXX=shared: conda-forge's zig links it instead of its bundled static libc++, so C++ artifacts will depend on it at runtime without declaring it. Declare 'libcxx' as a host dependency, keep it out of build dependencies, or set ZIG_LIBCXX=static in the backend's env config." >&2
+      break
+    fi
+  done
+fi
 {% endif %}
 {% if is_bash -%}
 mkdir -p "{{ install_prefix }}"
 {%- else -%}
 if not exist "{{ install_prefix }}" mkdir "{{ install_prefix }}"
 {%- endif %}
-zig build --build-file "{{ source_dir }}{{ "/" if is_bash else "\\" }}build.zig" --prefix "{{ install_prefix }}" --search-prefix "{{ install_prefix }}"{% for arg in args %} {{ arg }}{% endfor %}
+{# Paths and args are quoted for the script's shell (pixi #7654):
+    `quote_literal` passes the source path as written, `quote_arg` keeps
+    `$VAR`/`%VAR%` references in extra-args expanding. -#}
+zig build --build-file {{ (source_dir ~ ("/" if is_bash else "\\") ~ "build.zig") | quote_literal }} --prefix "{{ install_prefix }}" --search-prefix "{{ install_prefix }}"{% for flag in verbosity_flags %} {{ flag }}{% endfor %}{% for arg in args %} {{ arg | quote_arg }}{% endfor %}
 {%- if not is_bash %}
 if errorlevel 1 exit 1
 {%- endif %}

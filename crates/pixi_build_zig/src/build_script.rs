@@ -1,4 +1,5 @@
 use minijinja::Environment;
+use pixi_build_backend::shell_quote::Shell;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -40,21 +41,36 @@ pub struct BuildScriptContext {
     /// the compiled build system and compiler_rt are reused across builds.
     pub shared_global_cache_dir: Option<String>,
 
-    /// Emit a build-time warning when a shared libc++ sits in
-    /// `$BUILD_PREFIX/lib`: conda-forge's zig is patched to prefer it over
-    /// the bundled static libc++, which silently gives C++ artifacts an
-    /// undeclared runtime dependency. The probe only fires when target and
-    /// build arch match, so this is set for native builds only. Bash only.
+    /// Emit a build-time warning when a shared libc++ dylib sits in
+    /// `$BUILD_PREFIX/lib` and `ZIG_LIBCXX=shared`: conda-forge's zig then
+    /// links it instead of the bundled static libc++, which silently gives
+    /// C++ artifacts an undeclared runtime dependency. The zig probe is
+    /// darwin-only and arch-checked, so this is set for native macOS builds
+    /// only. Bash only.
     pub warn_shared_libcxx: bool,
+
+    /// `zig build` flags that follow the build log level (pixi #7573):
+    /// none by default, `--summary all` with `pixi -vv`, plus `--verbose`
+    /// (every command zig runs) with `pixi -vvv`.
+    pub verbosity_flags: Vec<&'static str>,
 }
 
 impl BuildScriptContext {
-    pub fn render(&self) -> String {
-        let env = Environment::new();
-        let template = env
-            .template_from_str(include_str!("build_script.j2"))
-            .unwrap();
-        template.render(self).unwrap().trim().to_string()
+    /// Renders the script, failing when an argument cannot be quoted for
+    /// the script's shell (a line break in a cmd.exe argument).
+    pub fn render(&self) -> Result<String, minijinja::Error> {
+        let mut env = Environment::new();
+        if self.is_bash {
+            Shell::Bash
+        } else {
+            Shell::CmdExe
+        }
+        .add_filters(&mut env);
+        let template = env.template_from_str(include_str!("build_script.j2"))?;
+        Ok(template
+            .render(minijinja::value::Serde(self))?
+            .trim()
+            .to_string())
     }
 }
 
@@ -75,37 +91,39 @@ mod test {
             export_local_cache: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
+            verbosity_flags: vec![],
         }
         .render()
+        .unwrap()
     }
 
     #[test]
     fn test_build_script_bash() {
-        insta::assert_snapshot!(render(true, false, None), @r###"
+        insta::assert_snapshot!(render(true, false, None), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
 
         mkdir -p "$PREFIX"
-        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX" -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline -Doptimize=ReleaseFast
-        "###);
+        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
+        "#);
     }
 
     #[test]
     fn test_build_script_cmdexe() {
-        insta::assert_snapshot!(render(false, true, None), @r###"
+        insta::assert_snapshot!(render(false, true, None), @r#"
         SET "ZIG_GLOBAL_CACHE_DIR=%SRC_DIR%\.zig-global-cache"
         SET "ZIG_LOCAL_CACHE_DIR=%SRC_DIR%\.zig-local-cache"
 
         if not exist "%LIBRARY_PREFIX%" mkdir "%LIBRARY_PREFIX%"
-        zig build --build-file "my-source-dir\build.zig" --prefix "%LIBRARY_PREFIX%" --search-prefix "%LIBRARY_PREFIX%" -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline -Doptimize=ReleaseFast
+        zig build --build-file "my-source-dir\build.zig" --prefix "%LIBRARY_PREFIX%" --search-prefix "%LIBRARY_PREFIX%" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
         if errorlevel 1 exit 1
-        "###);
+        "#);
     }
 
     #[test]
     fn test_build_script_c_toolchain_bash() {
         let flags = String::from(" -target x86_64-linux-gnu.2.28 -mcpu=baseline");
-        insta::assert_snapshot!(render(true, false, Some(flags)), @r###"
+        insta::assert_snapshot!(render(true, false, Some(flags)), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
 
@@ -117,14 +135,14 @@ mod test {
         export CXX_FOR_BUILD="zig c++"
 
         mkdir -p "$PREFIX"
-        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX" -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline -Doptimize=ReleaseFast
-        "###);
+        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
+        "#);
     }
 
     #[test]
     fn test_build_script_c_toolchain_cmdexe() {
         let flags = String::from(" -target x86_64-windows-gnu -mcpu=baseline");
-        insta::assert_snapshot!(render(false, true, Some(flags)), @r###"
+        insta::assert_snapshot!(render(false, true, Some(flags)), @r#"
         SET "ZIG_GLOBAL_CACHE_DIR=%SRC_DIR%\.zig-global-cache"
         SET "ZIG_LOCAL_CACHE_DIR=%SRC_DIR%\.zig-local-cache"
 
@@ -136,9 +154,9 @@ mod test {
         SET "CXX_FOR_BUILD=zig c++"
 
         if not exist "%LIBRARY_PREFIX%" mkdir "%LIBRARY_PREFIX%"
-        zig build --build-file "my-source-dir\build.zig" --prefix "%LIBRARY_PREFIX%" --search-prefix "%LIBRARY_PREFIX%" -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline -Doptimize=ReleaseFast
+        zig build --build-file "my-source-dir\build.zig" --prefix "%LIBRARY_PREFIX%" --search-prefix "%LIBRARY_PREFIX%" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
         if errorlevel 1 exit 1
-        "###);
+        "#);
     }
 
     #[test]
@@ -146,13 +164,13 @@ mod test {
         // Cross-compiling FOR Windows FROM a unix machine: bash syntax, but
         // the install prefix must still follow the conda Library\ convention
         // of the target platform.
-        insta::assert_snapshot!(render(true, true, None), @r###"
+        insta::assert_snapshot!(render(true, true, None), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
 
         mkdir -p "$PREFIX/Library"
-        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX/Library" --search-prefix "$PREFIX/Library" -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=baseline -Doptimize=ReleaseFast
-        "###);
+        zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX/Library" --search-prefix "$PREFIX/Library" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
+        "#);
     }
 
     #[test]
@@ -167,8 +185,10 @@ mod test {
             export_local_cache: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
+            verbosity_flags: vec![],
         }
-        .render();
+        .render()
+        .unwrap();
         assert!(!script.contains("ZIG_GLOBAL_CACHE_DIR"));
         assert!(script.contains(r#"export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache""#));
     }
@@ -185,8 +205,10 @@ mod test {
             export_local_cache: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
+            verbosity_flags: vec![],
         }
-        .render();
+        .render()
+        .unwrap();
         insta::assert_snapshot!(script, @r###"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
@@ -194,6 +216,78 @@ mod test {
         mkdir -p "$PREFIX"
         zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX"
         "###);
+    }
+
+    #[test]
+    fn test_build_script_quotes_paths_and_args() {
+        let render = |is_bash: bool| {
+            super::BuildScriptContext {
+                source_dir: String::from(if is_bash {
+                    "/src/my dir/$HOME"
+                } else {
+                    r"C:\src\my dir"
+                }),
+                args: vec!["-Dname=a b".to_string(), "-Dprefix=$PREFIX".to_string()],
+                cc_flags: None,
+                is_bash,
+                host_is_windows: !is_bash,
+                export_global_cache: false,
+                export_local_cache: false,
+                shared_global_cache_dir: None,
+                warn_shared_libcxx: false,
+                verbosity_flags: vec![],
+            }
+            .render()
+        };
+        let bash = render(true).unwrap();
+        // The path is literal: `$HOME` must not expand.
+        assert!(bash.contains(r#"--build-file "/src/my dir/\$HOME/build.zig""#));
+        // Extra args stay one argument each and keep variable expansion.
+        assert!(bash.contains(r#" "-Dname=a b" "-Dprefix=$PREFIX""#));
+        let cmd = render(false).unwrap();
+        assert!(cmd.contains(r#"--build-file "C:\src\my dir\build.zig""#));
+    }
+
+    #[test]
+    fn test_build_script_verbosity_flags() {
+        let render = |verbosity_flags: Vec<&'static str>| {
+            super::BuildScriptContext {
+                source_dir: String::from("src"),
+                args: vec!["-Dfoo=bar".to_string()],
+                cc_flags: None,
+                is_bash: true,
+                host_is_windows: false,
+                export_global_cache: false,
+                export_local_cache: false,
+                shared_global_cache_dir: None,
+                warn_shared_libcxx: false,
+                verbosity_flags,
+            }
+            .render()
+            .unwrap()
+        };
+        assert!(!render(vec![]).contains("--summary"));
+        assert!(
+            render(vec!["--summary", "all", "--verbose"])
+                .contains(r#"--search-prefix "$PREFIX" --summary all --verbose "-Dfoo=bar""#)
+        );
+    }
+
+    #[test]
+    fn test_build_script_rejects_line_break_in_cmdexe_arg() {
+        let context = super::BuildScriptContext {
+            source_dir: String::from("src"),
+            args: vec!["-Dx=a\nb".to_string()],
+            cc_flags: None,
+            is_bash: false,
+            host_is_windows: true,
+            export_global_cache: false,
+            export_local_cache: false,
+            shared_global_cache_dir: None,
+            warn_shared_libcxx: false,
+            verbosity_flags: vec![],
+        };
+        assert!(context.render().is_err());
     }
 
     #[test]
@@ -209,13 +303,17 @@ mod test {
                 export_local_cache: true,
                 shared_global_cache_dir: None,
                 warn_shared_libcxx: true,
+                verbosity_flags: vec![],
             }
             .render()
+            .unwrap()
         };
         let bash = render(true);
+        assert!(bash.contains(r#"if [ "${ZIG_LIBCXX:-}" = "shared" ]; then"#));
         assert!(bash.contains(
-            r#"for f in "$BUILD_PREFIX"/lib/libc++.so* "$BUILD_PREFIX"/lib/libc++.*dylib; do"#
+            r#"for f in "$BUILD_PREFIX"/lib/libc++.1.dylib "$BUILD_PREFIX"/lib/libc++.dylib; do"#
         ));
+        assert!(!bash.contains("libc++.so"));
         assert!(bash.contains("WARNING: shared libc++ found"));
         // The warning precedes the build so it is visible even when the
         // build fails.
@@ -241,8 +339,10 @@ mod test {
                     r"C:\ws\.pixi\scratch-v0\zig-global-cache".to_string()
                 }),
                 warn_shared_libcxx: false,
+                verbosity_flags: vec![],
             }
             .render()
+            .unwrap()
         };
         let bash = render(true);
         assert!(
