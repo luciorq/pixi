@@ -148,6 +148,7 @@ impl GenerateRecipe for ZigGenerator {
             // HOME-based global cache that would defeat hermetic builds.
             export_global_cache: !config.env.contains_key("ZIG_GLOBAL_CACHE_DIR"),
             export_local_cache: !config.env.contains_key("ZIG_LOCAL_CACHE_DIR"),
+            export_pkg_dir: !config.env.contains_key("ZIG_LOCAL_PKG_DIR"),
             // Share the global cache across the workspace's builds through
             // pixi's scratch directory (zig 0.17 compiles its build system
             // into the global cache on first use, ~100 s cold). Falls back
@@ -216,6 +217,10 @@ impl GenerateRecipe for ZigGenerator {
             "build.zig",
             // Zon manifests, including those of vendored path dependencies
             "**/build.zig.zon",
+            // ...but not packages zig fetched into `zig-pkg/` (a manual
+            // `zig build` in the source tree creates it; backend builds
+            // redirect it with ZIG_LOCAL_PKG_DIR).
+            "!**/zig-pkg/**",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -911,10 +916,16 @@ mod tests {
             "version": "0.1.0",
         });
 
-        let env = IndexMap::from([(
-            "ZIG_GLOBAL_CACHE_DIR".to_string(),
-            "/shared/zig-cache".to_string(),
-        )]);
+        let env = IndexMap::from([
+            (
+                "ZIG_GLOBAL_CACHE_DIR".to_string(),
+                "/shared/zig-cache".to_string(),
+            ),
+            (
+                "ZIG_LOCAL_PKG_DIR".to_string(),
+                "/shared/zig-pkg".to_string(),
+            ),
+        ]);
 
         let generated_recipe = ZigGenerator::default()
             .generate_recipe(
@@ -940,6 +951,10 @@ mod tests {
         assert!(
             !content.contains("export ZIG_GLOBAL_CACHE_DIR"),
             "user-provided cache dir must suppress the script export"
+        );
+        assert!(
+            !content.contains("export ZIG_LOCAL_PKG_DIR"),
+            "user-provided package dir must suppress the script export"
         );
         assert!(content.contains("export ZIG_LOCAL_CACHE_DIR"));
     }
@@ -969,5 +984,6 @@ mod tests {
         assert!(contains("**/*.zig"));
         assert!(contains("build.zig"));
         assert!(contains("**/build.zig.zon"));
+        assert!(contains("!**/zig-pkg/**"));
     }
 }

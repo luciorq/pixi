@@ -35,6 +35,15 @@ pub struct BuildScriptContext {
     pub export_global_cache: bool,
     pub export_local_cache: bool,
 
+    /// Export `ZIG_LOCAL_PKG_DIR` pointing into the work directory (false
+    /// when the user sets it through `env`). zig 0.17+ unpacks fetched
+    /// (URL) dependencies into `<build root>/zig-pkg`, i.e. into the
+    /// package's source tree, which would modify the user's checkout and
+    /// re-trigger the `**/build.zig.zon` input glob. The compressed
+    /// packages stay in the (shared) global cache, so a per-build directory
+    /// re-extracts without network access.
+    pub export_pkg_dir: bool,
+
     /// When set (and `export_global_cache` is true), `ZIG_GLOBAL_CACHE_DIR`
     /// points at this absolute path — pixi's per-workspace scratch
     /// directory — instead of a per-build directory under `$SRC_DIR`, so
@@ -89,6 +98,7 @@ mod test {
             host_is_windows,
             export_global_cache: true,
             export_local_cache: true,
+            export_pkg_dir: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
             verbosity_flags: vec![],
@@ -102,6 +112,7 @@ mod test {
         insta::assert_snapshot!(render(true, false, None), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
+        export ZIG_LOCAL_PKG_DIR="$SRC_DIR/.zig-pkg"
 
         mkdir -p "$PREFIX"
         zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
@@ -113,6 +124,7 @@ mod test {
         insta::assert_snapshot!(render(false, true, None), @r#"
         SET "ZIG_GLOBAL_CACHE_DIR=%SRC_DIR%\.zig-global-cache"
         SET "ZIG_LOCAL_CACHE_DIR=%SRC_DIR%\.zig-local-cache"
+        SET "ZIG_LOCAL_PKG_DIR=%SRC_DIR%\.zig-pkg"
 
         if not exist "%LIBRARY_PREFIX%" mkdir "%LIBRARY_PREFIX%"
         zig build --build-file "my-source-dir\build.zig" --prefix "%LIBRARY_PREFIX%" --search-prefix "%LIBRARY_PREFIX%" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
@@ -126,6 +138,7 @@ mod test {
         insta::assert_snapshot!(render(true, false, Some(flags)), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
+        export ZIG_LOCAL_PKG_DIR="$SRC_DIR/.zig-pkg"
 
         export CC="zig cc -target x86_64-linux-gnu.2.28 -mcpu=baseline"
         export CXX="zig c++ -target x86_64-linux-gnu.2.28 -mcpu=baseline"
@@ -145,6 +158,7 @@ mod test {
         insta::assert_snapshot!(render(false, true, Some(flags)), @r#"
         SET "ZIG_GLOBAL_CACHE_DIR=%SRC_DIR%\.zig-global-cache"
         SET "ZIG_LOCAL_CACHE_DIR=%SRC_DIR%\.zig-local-cache"
+        SET "ZIG_LOCAL_PKG_DIR=%SRC_DIR%\.zig-pkg"
 
         SET "CC=zig cc -target x86_64-windows-gnu -mcpu=baseline"
         SET "CXX=zig c++ -target x86_64-windows-gnu -mcpu=baseline"
@@ -167,6 +181,7 @@ mod test {
         insta::assert_snapshot!(render(true, true, None), @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
+        export ZIG_LOCAL_PKG_DIR="$SRC_DIR/.zig-pkg"
 
         mkdir -p "$PREFIX/Library"
         zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX/Library" --search-prefix "$PREFIX/Library" "-Dtarget=x86_64-linux-gnu.2.28" "-Dcpu=baseline" "-Doptimize=ReleaseFast"
@@ -183,6 +198,7 @@ mod test {
             host_is_windows: false,
             export_global_cache: false,
             export_local_cache: true,
+            export_pkg_dir: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
             verbosity_flags: vec![],
@@ -191,6 +207,8 @@ mod test {
         .unwrap();
         assert!(!script.contains("ZIG_GLOBAL_CACHE_DIR"));
         assert!(script.contains(r#"export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache""#));
+        // Fetched packages go to the work directory, not the source tree.
+        assert!(script.contains(r#"export ZIG_LOCAL_PKG_DIR="$SRC_DIR/.zig-pkg""#));
     }
 
     #[test]
@@ -203,19 +221,21 @@ mod test {
             host_is_windows: false,
             export_global_cache: true,
             export_local_cache: true,
+            export_pkg_dir: true,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
             verbosity_flags: vec![],
         }
         .render()
         .unwrap();
-        insta::assert_snapshot!(script, @r###"
+        insta::assert_snapshot!(script, @r#"
         export ZIG_GLOBAL_CACHE_DIR="$SRC_DIR/.zig-global-cache"
         export ZIG_LOCAL_CACHE_DIR="$SRC_DIR/.zig-local-cache"
+        export ZIG_LOCAL_PKG_DIR="$SRC_DIR/.zig-pkg"
 
         mkdir -p "$PREFIX"
         zig build --build-file "my-source-dir/build.zig" --prefix "$PREFIX" --search-prefix "$PREFIX"
-        "###);
+        "#);
     }
 
     #[test]
@@ -233,6 +253,7 @@ mod test {
                 host_is_windows: !is_bash,
                 export_global_cache: false,
                 export_local_cache: false,
+                export_pkg_dir: false,
                 shared_global_cache_dir: None,
                 warn_shared_libcxx: false,
                 verbosity_flags: vec![],
@@ -259,6 +280,7 @@ mod test {
                 host_is_windows: false,
                 export_global_cache: false,
                 export_local_cache: false,
+                export_pkg_dir: false,
                 shared_global_cache_dir: None,
                 warn_shared_libcxx: false,
                 verbosity_flags,
@@ -283,6 +305,7 @@ mod test {
             host_is_windows: true,
             export_global_cache: false,
             export_local_cache: false,
+            export_pkg_dir: false,
             shared_global_cache_dir: None,
             warn_shared_libcxx: false,
             verbosity_flags: vec![],
@@ -301,6 +324,7 @@ mod test {
                 host_is_windows: !is_bash,
                 export_global_cache: true,
                 export_local_cache: true,
+                export_pkg_dir: true,
                 shared_global_cache_dir: None,
                 warn_shared_libcxx: true,
                 verbosity_flags: vec![],
@@ -333,6 +357,7 @@ mod test {
                 host_is_windows: !is_bash,
                 export_global_cache: true,
                 export_local_cache: true,
+                export_pkg_dir: true,
                 shared_global_cache_dir: Some(if is_bash {
                     "/ws/.pixi/scratch-v0/zig-global-cache".to_string()
                 } else {

@@ -40,6 +40,9 @@ SET "{{ key }}={{ value }}"
 {%- if export_local_cache %}
 {{ export("ZIG_LOCAL_CACHE_DIR", env("SRC_DIR") ~ ("/" if is_bash else "\\") ~ ".zig-local-cache") }}
 {%- endif %}
+{%- if export_pkg_dir %}
+{{ export("ZIG_LOCAL_PKG_DIR", env("SRC_DIR") ~ ("/" if is_bash else "\\") ~ ".zig-pkg") }}
+{%- endif %}
 {% if cc_flags is not none %}
 {{ export("CC", "zig cc" ~ cc_flags) }}
 {{ export("CXX", "zig c++" ~ cc_flags) }}

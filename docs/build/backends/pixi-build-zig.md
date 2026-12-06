@@ -45,7 +45,9 @@ The backend automatically generates conda packages from Zig projects by:
   reused across the workspace's builds (zig 0.17 compiles its build system
   into the global cache on first use), overriding the HOME-based default
   the conda-forge zig activation sets; see `shared-global-cache`, or
-  provide either variable through the `env` option to take over
+  provide either variable through the `env` option to take over; fetched
+  URL dependencies are unpacked into the work directory
+  (`ZIG_LOCAL_PKG_DIR`), never into the source tree
 
 ## Basic Usage
 
@@ -445,10 +447,17 @@ recommended approach for conda packages. The backend watches every
 rebuilds.
 
 URL dependencies also work: the build environment is not
-network-sandboxed, so zig fetches them during the build into the
-work-directory cache, and the zon `hash` field still pins the content.
-Note the trade-off: the build then depends on the URL being reachable, so
-prefer vendoring for reproducibility.
+network-sandboxed, so zig fetches them during the build, and the zon `hash`
+field still pins the content. zig (0.17 and later) would unpack them into a
+`zig-pkg/` directory inside the package's source tree; the backend points
+`ZIG_LOCAL_PKG_DIR` at the work directory instead, so a build never writes
+into your checkout, and the compressed packages stay in the global cache
+(see `shared-global-cache`), so later builds re-extract them without
+network access. `zig-pkg/` directories, such as one left by a manual
+`zig build`, are excluded from the input globs. Set `ZIG_LOCAL_PKG_DIR`
+through the `env` option to take over. Note the trade-off: a first build
+depends on the URL being reachable, so prefer vendoring for
+reproducibility.
 
 ## Limitations
 
