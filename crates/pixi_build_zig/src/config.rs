@@ -81,13 +81,18 @@ pub struct ZigBackendConfig {
     pub optimize: Option<ZigOptimize>,
     /// The glibc version appended to `*-linux-gnu` target triples, e.g.
     /// `2.28` producing `x86_64-linux-gnu.2.28`. Defaults to `2.28`, matching
-    /// the conda-forge sysroot. Set to an empty string to omit the suffix.
+    /// the conda-forge sysroot. The package gets a matching `__glibc >=V` run
+    /// requirement. Set to an empty string to omit the suffix (and the
+    /// requirement).
     pub glibc_version: Option<String>,
     /// The ABI used for Windows targets. Defaults to `gnu` (MinGW-w64/UCRT),
     /// which zig supports out of the box on every build machine.
     pub windows_abi: Option<WindowsAbi>,
     /// Minimum macOS version appended to `*-macos` target triples, e.g.
-    /// `11.0` producing `aarch64-macos.11.0`. No suffix when unset.
+    /// `11.0` producing `aarch64-macos.11.0`. Defaults to `13.0` (zig 0.17's
+    /// own default is 15.0). The package gets a matching `__osx >=V` run
+    /// requirement. Set to an empty string to omit the suffix (zig's default
+    /// applies, and no requirement is added).
     pub macos_deployment_target: Option<String>,
     /// Whether the project's `build.zig` uses `b.standardTargetOptions` and
     /// `b.standardOptimizeOption` (the ecosystem convention). When set to
@@ -129,6 +134,27 @@ pub struct ZigBackendConfig {
     /// `$SRC_DIR`. An explicit `ZIG_GLOBAL_CACHE_DIR` in `env` overrides
     /// both. Defaults to `true`.
     pub shared_global_cache: Option<bool>,
+    /// Remove debug information from the files the build installs. On
+    /// linux and macOS targets every ELF/Mach-O file and static archive the
+    /// build installed goes through `llvm-strip --strip-debug` (symbol
+    /// tables stay, so backtraces keep function names), and `llvm-tools`
+    /// joins the build requirements: `zig objcopy` cannot strip (0.17.1:
+    /// "unimplemented" for ELF, Mach-O and PE rejected). `llvm-strip`
+    /// re-signs ad-hoc-signed Mach-O files. On Windows targets the `.pdb`
+    /// files the build created are deleted (zig writes them even at
+    /// `-g0`). Files from host dependencies are never touched. Defaults to
+    /// `false`.
+    pub strip: Option<bool>,
+    /// Build in zig's system package mode: `zig build --system <dir>`,
+    /// with `<dir>` relative to the manifest directory. zig then never
+    /// fetches; every URL dependency of `build.zig.zon` (transitively) must
+    /// be present as `<dir>/<hash>/`, e.g. copied from the `zig-pkg/`
+    /// directory a `zig build --fetch` fills. This makes builds with URL
+    /// dependencies work offline. zig does not re-hash these directories,
+    /// so their content is trusted as committed. The directory is added to
+    /// the input globs, and `ZIG_LOCAL_PKG_DIR` is not exported (zig 0.17.1
+    /// looks for packages there even in system mode, ignoring `--system`).
+    pub system_package_dir: Option<String>,
 }
 
 impl BackendConfig for ZigBackendConfig {
@@ -185,6 +211,11 @@ impl BackendConfig for ZigBackendConfig {
             shared_global_cache: target_config
                 .shared_global_cache
                 .or(self.shared_global_cache),
+            strip: target_config.strip.or(self.strip),
+            system_package_dir: target_config
+                .system_package_dir
+                .clone()
+                .or_else(|| self.system_package_dir.clone()),
         })
     }
 }
@@ -215,6 +246,8 @@ mod tests {
             "standard-options": true,
             "toolchain-package": "zig-upstream ==0.17.0",
             "shared-global-cache": false,
+            "strip": true,
+            "system-package-dir": "zig-vendor",
         });
         let config = serde_json::from_value::<ZigBackendConfig>(json_data).unwrap();
         assert_eq!(config.optimize, Some(ZigOptimize::ReleaseSafe));
@@ -223,6 +256,8 @@ mod tests {
             Some("zig-upstream ==0.17.0")
         );
         assert_eq!(config.shared_global_cache, Some(false));
+        assert_eq!(config.strip, Some(true));
+        assert_eq!(config.system_package_dir.as_deref(), Some("zig-vendor"));
         assert_eq!(config.windows_abi, Some(WindowsAbi::Msvc));
         assert_eq!(config.glibc_version.as_deref(), Some("2.34"));
     }

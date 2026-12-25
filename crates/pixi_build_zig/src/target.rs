@@ -16,21 +16,42 @@ use crate::config::ZigBackendConfig;
 /// glibc of the conda-forge `sysroot_linux-64` in current use.
 const DEFAULT_GLIBC_VERSION: &str = "2.28";
 
+/// The default minimum macOS version appended to `*-macos` triples. zig
+/// 0.17's own default is 15.0 (its `Target.zig` version range); 13.0 is the
+/// floor the zig-built conda ecosystem (libs-zig-pixi, r-zig) targets with the
+/// same zig, so packages from this backend run wherever those do.
+const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "13.0";
+
+/// The glibc version the backend appends to `*-linux-gnu` triples, if any.
+fn glibc_version(config: &ZigBackendConfig) -> Option<&str> {
+    match config.glibc_version.as_deref() {
+        Some("") => None,
+        Some(version) => Some(version),
+        None => Some(DEFAULT_GLIBC_VERSION),
+    }
+}
+
+/// The minimum macOS version the backend appends to `*-macos` triples, if any.
+fn macos_deployment_target(config: &ZigBackendConfig) -> Option<&str> {
+    match config.macos_deployment_target.as_deref() {
+        Some("") => None,
+        Some(version) => Some(version),
+        None => Some(DEFAULT_MACOS_DEPLOYMENT_TARGET),
+    }
+}
+
 /// Derive the zig target triple for a conda platform.
 ///
 /// Returns an error for platforms zig has no obvious triple for; users can
 /// always take over with the `target` config option.
 pub fn zig_triple(host_platform: Subdir, config: &ZigBackendConfig) -> miette::Result<String> {
-    let glibc = match config.glibc_version.as_deref() {
-        Some("") => String::new(),
-        Some(version) => format!(".{version}"),
-        None => format!(".{DEFAULT_GLIBC_VERSION}"),
-    };
+    let glibc = glibc_version(config)
+        .map(|version| format!(".{version}"))
+        .unwrap_or_default();
     let windows_abi = config.windows_abi.unwrap_or_default();
-    let macos = match config.macos_deployment_target.as_deref() {
-        Some(version) => format!(".{version}"),
-        None => String::new(),
-    };
+    let macos = macos_deployment_target(config)
+        .map(|version| format!(".{version}"))
+        .unwrap_or_default();
 
     let triple = match host_platform {
         Subdir::Linux64 => format!("x86_64-linux-gnu{glibc}"),
@@ -78,6 +99,61 @@ pub fn zig_cc_flags(host_platform: Subdir, config: &ZigBackendConfig) -> miette:
     };
     let cpu = config.cpu.as_deref().unwrap_or("baseline");
     Ok(format!(" -target {triple} -mcpu={cpu}"))
+}
+
+/// The run requirement on the C library or OS version the backend's own
+/// target triple implies: `__glibc >=V` for `*-linux-gnu.V`, `__osx >=V` for
+/// `*-macos.V`. conda-forge packages get these from the sysroot and SDK
+/// packages' run exports; a zig build uses neither, so without them a package
+/// linked against glibc 2.28 or stamped with a macOS minimum installs on an
+/// older system and fails to start there.
+///
+/// `None` when the backend does not choose the triple (`target` set, or
+/// `standard-options = false`) or the triple carries no version.
+pub fn virtual_package_requirement(
+    host_platform: Subdir,
+    config: &ZigBackendConfig,
+) -> Option<String> {
+    if config.target.is_some() || !config.standard_options.unwrap_or(true) {
+        return None;
+    }
+    if host_platform.is_linux() {
+        glibc_version(config).map(|version| format!("__glibc >={version}"))
+    } else if host_platform.is_osx() {
+        macos_deployment_target(config).map(|version| format!("__osx >={version}"))
+    } else {
+        None
+    }
+}
+
+/// Like [`zig_cc_flags`], with the glibc version removed from a `*-linux-gnu*`
+/// triple. zig 0.17 exits 1 on a compiler query (`-dumpversion`,
+/// `-dumpmachine`, `-v`, `-print-*`, ... with no input file) for a triple
+/// that carries a glibc version, although it prints the answer, and
+/// configure scripts then reject the compiler. Real compiles and links keep
+/// the version. Equal to [`zig_cc_flags`] when there is nothing to strip.
+pub fn zig_cc_query_flags(
+    host_platform: Subdir,
+    config: &ZigBackendConfig,
+) -> miette::Result<String> {
+    let flags = zig_cc_flags(host_platform, config)?;
+    Ok(flags
+        .split(' ')
+        .map(strip_glibc_version)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// `x86_64-linux-gnu.2.28` -> `x86_64-linux-gnu`; anything that is not a
+/// triple with a versioned `gnu*` ABI is returned unchanged.
+fn strip_glibc_version(word: &str) -> String {
+    match word.rsplit_once('-') {
+        Some((head, abi)) if abi.starts_with("gnu") && abi.contains('.') => {
+            let abi = abi.split('.').next().unwrap_or(abi);
+            format!("{head}-{abi}")
+        }
+        _ => word.to_string(),
+    }
 }
 
 /// The `-D` args the backend derives from the platform and configuration.
@@ -190,8 +266,13 @@ mod tests {
     fn test_macos_deployment_target_suffix() {
         assert_eq!(
             zig_triple(Subdir::OsxArm64, &config()).unwrap(),
-            "aarch64-macos"
+            "aarch64-macos.13.0"
         );
+        let cfg = ZigBackendConfig {
+            macos_deployment_target: Some(String::new()),
+            ..config()
+        };
+        assert_eq!(zig_triple(Subdir::Osx64, &cfg).unwrap(), "x86_64-macos");
         let cfg = ZigBackendConfig {
             macos_deployment_target: Some("11.0".to_string()),
             ..config()
@@ -200,6 +281,90 @@ mod tests {
             zig_triple(Subdir::OsxArm64, &cfg).unwrap(),
             "aarch64-macos.11.0"
         );
+    }
+
+    #[test]
+    fn test_virtual_package_requirement_follows_triple() {
+        let req = |subdir, cfg: &ZigBackendConfig| virtual_package_requirement(subdir, cfg);
+        assert_eq!(
+            req(Subdir::Linux64, &config()).as_deref(),
+            Some("__glibc >=2.28")
+        );
+        assert_eq!(
+            req(Subdir::LinuxAarch64, &config()).as_deref(),
+            Some("__glibc >=2.28")
+        );
+        assert_eq!(
+            req(Subdir::OsxArm64, &config()).as_deref(),
+            Some("__osx >=13.0")
+        );
+        assert_eq!(
+            req(Subdir::Osx64, &config()).as_deref(),
+            Some("__osx >=13.0")
+        );
+        assert_eq!(req(Subdir::Win64, &config()), None);
+        assert_eq!(req(Subdir::WasiWasm32, &config()), None);
+
+        let cfg = ZigBackendConfig {
+            glibc_version: Some("2.17".to_string()),
+            macos_deployment_target: Some("11.0".to_string()),
+            ..config()
+        };
+        assert_eq!(
+            req(Subdir::Linux64, &cfg).as_deref(),
+            Some("__glibc >=2.17")
+        );
+        assert_eq!(req(Subdir::OsxArm64, &cfg).as_deref(), Some("__osx >=11.0"));
+
+        // No version in the triple, or a triple the backend did not choose:
+        // nothing to derive.
+        let cfg = ZigBackendConfig {
+            glibc_version: Some(String::new()),
+            macos_deployment_target: Some(String::new()),
+            ..config()
+        };
+        assert_eq!(req(Subdir::Linux64, &cfg), None);
+        assert_eq!(req(Subdir::OsxArm64, &cfg), None);
+        for cfg in [
+            ZigBackendConfig {
+                target: Some("native".to_string()),
+                ..config()
+            },
+            ZigBackendConfig {
+                target: Some("x86_64-linux-musl".to_string()),
+                ..config()
+            },
+            ZigBackendConfig {
+                standard_options: Some(false),
+                ..config()
+            },
+        ] {
+            assert_eq!(req(Subdir::Linux64, &cfg), None);
+        }
+    }
+
+    #[test]
+    fn test_cc_query_flags_drop_the_glibc_version() {
+        assert_eq!(
+            zig_cc_query_flags(Subdir::Linux64, &config()).unwrap(),
+            " -target x86_64-linux-gnu -mcpu=baseline"
+        );
+        assert_eq!(
+            zig_cc_query_flags(Subdir::LinuxArmV7l, &config()).unwrap(),
+            " -target arm-linux-gnueabihf -mcpu=baseline"
+        );
+        // Nothing to strip: identical to the regular flags.
+        for subdir in [Subdir::OsxArm64, Subdir::Win64] {
+            assert_eq!(
+                zig_cc_query_flags(subdir, &config()).unwrap(),
+                zig_cc_flags(subdir, &config()).unwrap()
+            );
+        }
+        let cfg = ZigBackendConfig {
+            target: Some("native".to_string()),
+            ..config()
+        };
+        assert_eq!(zig_cc_query_flags(Subdir::Linux64, &cfg).unwrap(), "");
     }
 
     #[test]

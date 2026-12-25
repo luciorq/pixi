@@ -45,6 +45,38 @@ fn zig_verbosity_flags(flag: Option<&str>) -> Vec<&'static str> {
     }
 }
 
+/// The `SOURCE_DATE_EPOCH` the build script exports in place of
+/// rattler-build's build time (2023-11-14T22:13:20Z), unless the user sets one
+/// through `env`.
+const FIXED_SOURCE_DATE_EPOCH: &str = "1700000000";
+
+/// The package that provides `llvm-strip` for the `strip` option.
+const STRIP_TOOL_PACKAGE: &str = "llvm-tools";
+
+/// Whether `strip` applies to a target at all: linux and macOS (ELF/Mach-O,
+/// stripped by llvm-strip) and Windows (.pdb files deleted). Other targets,
+/// such as wasm, are left as built.
+fn strip_applies(host_platform: Subdir) -> bool {
+    host_platform.is_linux() || host_platform.is_osx() || host_platform.is_windows()
+}
+
+/// Whether `strip` needs `llvm-strip` on the build machine: yes for linux
+/// and macOS targets, no for other targets (Windows .pdb files are deleted
+/// instead). The cmd.exe script cannot tell ELF/Mach-O files apart, so a
+/// linux or macOS target built on a Windows machine is an error.
+fn needs_strip_tool(host_platform: Subdir, build_platform: Subdir) -> miette::Result<bool> {
+    if !(host_platform.is_linux() || host_platform.is_osx()) {
+        return Ok(false);
+    }
+    if build_platform.is_windows() {
+        miette::bail!(
+            "`strip` is not supported when building for {host_platform} on a Windows machine; \
+             build on linux or macOS, or remove `strip`"
+        );
+    }
+    Ok(true)
+}
+
 /// Whether the build script probes for a shared libc++ that conda-forge's
 /// zig would link instead of its bundled static one. Since zig 0.17.1
 /// build 1 the feedstock's probe is darwin-only, opt-in via
@@ -122,25 +154,66 @@ impl GenerateRecipe for ZigGenerator {
             .build
             .push(Item::Value(Value::new_concrete(toolchain_spec, None)));
 
+        // `strip`: llvm-strip runs on the build machine for ELF/Mach-O
+        // targets; Windows targets only lose their .pdb files. The cmd.exe
+        // script has no file-type detection, so a non-Windows target built
+        // on a Windows machine cannot be stripped.
+        let strip = config.strip.unwrap_or(false) && strip_applies(host_platform);
+        if strip && needs_strip_tool(host_platform, build_subdir())? {
+            let spec: SerializableMatchSpec = STRIP_TOOL_PACKAGE.parse().into_diagnostic()?;
+            requirements
+                .build
+                .push(Item::Value(Value::new_concrete(spec, None)));
+        }
+
+        // The glibc or macOS floor baked into the target triple becomes a run
+        // requirement, as the sysroot/SDK run exports do for conda-forge.
+        if let Some(spec) = target::virtual_package_requirement(host_platform, config) {
+            let spec: SerializableMatchSpec = spec.parse().into_diagnostic()?;
+            requirements
+                .run
+                .push(Item::Value(Value::new_concrete(spec, None)));
+        }
+
         // Derive the `-Dtarget`/`-Dcpu`/`-Doptimize` flags from the host
         // platform (= the platform the package is built FOR). Emitting an
         // explicit target makes native builds and cross builds take the
         // exact same path.
         let mut args = target::zig_build_args(host_platform, config)?;
+        // System package mode: zig resolves URL dependencies from
+        // `<dir>/<hash>/` and never fetches. Rendered with `quote_literal`,
+        // like the source path, so `$`/`%` in the path stay literal.
+        let mut system_package_dir = None;
+        if let Some(dir) = &config.system_package_dir {
+            let path = manifest_root.join(dir);
+            if !path.is_dir() {
+                miette::bail!(
+                    "`system-package-dir` {dir:?} is not a directory (looked for {})",
+                    path.display()
+                );
+            }
+            system_package_dir = Some(path.display().to_string());
+        }
         args.extend(config.extra_args.iter().cloned());
 
         // Export the zig-based C toolchain for everything the build spawns,
         // unless the user opted out.
-        let cc_flags = if config.export_c_toolchain.unwrap_or(true) {
-            Some(target::zig_cc_flags(host_platform, config)?)
+        let (cc_flags, cc_query_flags) = if config.export_c_toolchain.unwrap_or(true) {
+            (
+                Some(target::zig_cc_flags(host_platform, config)?),
+                Some(target::zig_cc_query_flags(host_platform, config)?),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let build_script = BuildScriptContext {
             source_dir: manifest_root.display().to_string(),
             args,
             cc_flags,
+            cc_query_flags,
+            export_archiver: !build_subdir().is_osx(),
+            unset_zig_libcxx: !config.env.contains_key("ZIG_LIBCXX"),
             is_bash: !build_subdir().is_windows(),
             host_is_windows: host_platform.is_windows(),
             // An explicit value in the config's `env` wins; otherwise export
@@ -148,7 +221,13 @@ impl GenerateRecipe for ZigGenerator {
             // HOME-based global cache that would defeat hermetic builds.
             export_global_cache: !config.env.contains_key("ZIG_GLOBAL_CACHE_DIR"),
             export_local_cache: !config.env.contains_key("ZIG_LOCAL_CACHE_DIR"),
-            export_pkg_dir: !config.env.contains_key("ZIG_LOCAL_PKG_DIR"),
+            // zig 0.17.1 looks for packages in ZIG_LOCAL_PKG_DIR even in
+            // system package mode, ignoring the `--system` directory;
+            // system mode never fetches, so the redirect is not needed.
+            export_pkg_dir: !config.env.contains_key("ZIG_LOCAL_PKG_DIR")
+                && config.system_package_dir.is_none(),
+            source_date_epoch: (!config.env.contains_key("SOURCE_DATE_EPOCH"))
+                .then_some(FIXED_SOURCE_DATE_EPOCH),
             // Share the global cache across the workspace's builds through
             // pixi's scratch directory (zig 0.17 compiles its build system
             // into the global cache on first use, ~100 s cold). Falls back
@@ -161,10 +240,14 @@ impl GenerateRecipe for ZigGenerator {
             } else {
                 None
             },
-            warn_shared_libcxx: warns_shared_libcxx(host_platform, build_subdir()),
+            warn_shared_libcxx: warns_shared_libcxx(host_platform, build_subdir())
+                && config.env.contains_key("ZIG_LIBCXX"),
             verbosity_flags: zig_verbosity_flags(
                 pixi_build_backend::cli::build_tool_verbosity_flag(),
             ),
+            strip,
+            user_env: config.env.keys().cloned().collect(),
+            system_package_dir,
         }
         .render()
         .into_diagnostic()
@@ -224,6 +307,13 @@ impl GenerateRecipe for ZigGenerator {
         ]
         .iter()
         .map(|s| s.to_string())
+        // The vendored packages of system package mode are build inputs.
+        .chain(
+            config
+                .system_package_dir
+                .as_deref()
+                .map(|dir| format!("{}/**", dir.trim_end_matches('/'))),
+        )
         .chain(config.extra_input_globs.clone())
         .collect())
     }
@@ -421,6 +511,60 @@ mod tests {
             .map(|spec| spec.0.to_string())
             .collect();
         assert_eq!(build_specs, vec!["zig-upstream ==0.17.0".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_triple_floor_is_a_run_requirement() {
+        let project_model = project_fixture!({
+            "name": "foobar",
+            "version": "0.1.0",
+        });
+        let run_specs = |subdir, config: ZigBackendConfig| {
+            let project_model = project_model.clone();
+            async move {
+                ZigGenerator::default()
+                    .generate_recipe(
+                        &project_model,
+                        &config,
+                        PathBuf::from("."),
+                        subdir,
+                        None,
+                        &HashSet::new(),
+                        vec![],
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("Failed to generate recipe")
+                    .recipe
+                    .requirements
+                    .run
+                    .iter()
+                    .filter_map(|item| item.as_value().and_then(|v| v.as_concrete()))
+                    .map(|spec| spec.0.to_string())
+                    .collect::<Vec<String>>()
+            }
+        };
+        assert_eq!(
+            run_specs(Subdir::Linux64, ZigBackendConfig::default()).await,
+            vec!["__glibc >=2.28".to_string()]
+        );
+        assert_eq!(
+            run_specs(Subdir::OsxArm64, ZigBackendConfig::default()).await,
+            vec!["__osx >=13.0".to_string()]
+        );
+        assert!(
+            run_specs(Subdir::Win64, ZigBackendConfig::default())
+                .await
+                .is_empty()
+        );
+        let native = ZigBackendConfig {
+            target: Some("native".to_string()),
+            ..Default::default()
+        };
+        assert!(run_specs(Subdir::Linux64, native).await.is_empty());
     }
 
     #[tokio::test]
@@ -650,9 +794,55 @@ mod tests {
             .expect("Failed to generate recipe");
 
         let content = script_content(&generated_recipe);
-        assert!(content.contains(r#"CC="zig cc -target x86_64-linux-gnu.2.28 -mcpu=baseline""#));
+        // A bash wrapper: compiles keep the glibc version, queries drop it.
+        assert!(content.contains(r#"export CC="$SRC_DIR/.zig-cc/cc""#));
+        assert!(content.contains(r#"export CXX="$SRC_DIR/.zig-cc/c++""#));
+        assert!(content.contains(
+            r#"exec zig cc -target x86_64-linux-gnu.2.28 -mcpu=baseline -g0 -fno-sanitize=undefined -Wno-error=date-time "$@""#
+        ));
+        assert!(content.contains(
+            r#"exec zig cc -target x86_64-linux-gnu -mcpu=baseline -g0 -fno-sanitize=undefined -Wno-error=date-time "$@""#
+        ));
+        assert!(content.contains("unset ZIG_LIBCXX"));
         assert!(content.contains(r#"RANLIB="zig ranlib""#));
         assert!(content.contains(r#"CC_FOR_BUILD="zig cc""#));
+    }
+
+    #[tokio::test]
+    async fn test_user_env_wins_over_c_toolchain_exports() {
+        let project_model = project_fixture!({
+            "name": "foobar",
+            "version": "0.1.0",
+        });
+        let mut env = indexmap::IndexMap::new();
+        env.insert("CC".to_string(), "my-cc".to_string());
+        env.insert("AR".to_string(), "my-ar".to_string());
+        let generated_recipe = ZigGenerator::default()
+            .generate_recipe(
+                &project_model,
+                &ZigBackendConfig {
+                    env,
+                    ..Default::default()
+                },
+                PathBuf::from("."),
+                Subdir::Linux64,
+                None,
+                &HashSet::new(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to generate recipe");
+        let content = script_content(&generated_recipe);
+        // The user's CC and AR stay; the others are still exported.
+        assert!(!content.contains("export CC="), "{content}");
+        assert!(!content.contains("export AR="), "{content}");
+        assert!(content.contains(r#"export CXX="$SRC_DIR/.zig-cc/c++""#));
+        assert!(content.contains(r#"export RANLIB="zig ranlib""#));
+        assert!(content.contains(r#"export CC_FOR_BUILD="zig cc""#));
     }
 
     #[tokio::test]
@@ -925,6 +1115,7 @@ mod tests {
                 "ZIG_LOCAL_PKG_DIR".to_string(),
                 "/shared/zig-pkg".to_string(),
             ),
+            ("SOURCE_DATE_EPOCH".to_string(), "1234567890".to_string()),
         ]);
 
         let generated_recipe = ZigGenerator::default()
@@ -956,6 +1147,10 @@ mod tests {
             !content.contains("export ZIG_LOCAL_PKG_DIR"),
             "user-provided package dir must suppress the script export"
         );
+        assert!(
+            !content.contains("export SOURCE_DATE_EPOCH"),
+            "user-provided SOURCE_DATE_EPOCH must suppress the fixed export"
+        );
         assert!(content.contains("export ZIG_LOCAL_CACHE_DIR"));
     }
 
@@ -985,5 +1180,141 @@ mod tests {
         assert!(contains("build.zig"));
         assert!(contains("**/build.zig.zon"));
         assert!(contains("!**/zig-pkg/**"));
+    }
+
+    #[test]
+    fn test_strip_tool_follows_target_and_build_machine() {
+        assert!(needs_strip_tool(Subdir::Linux64, Subdir::Linux64).unwrap());
+        assert!(needs_strip_tool(Subdir::OsxArm64, Subdir::Linux64).unwrap());
+        assert!(!needs_strip_tool(Subdir::Win64, Subdir::Linux64).unwrap());
+        assert!(!needs_strip_tool(Subdir::Win64, Subdir::Win64).unwrap());
+        assert!(needs_strip_tool(Subdir::Linux64, Subdir::Win64).is_err());
+        // wasm: neither llvm-strip nor a strip step.
+        assert!(!needs_strip_tool(Subdir::EmscriptenWasm32, Subdir::Linux64).unwrap());
+        assert!(!strip_applies(Subdir::EmscriptenWasm32));
+        assert!(strip_applies(Subdir::LinuxAarch64) && strip_applies(Subdir::Win64));
+    }
+
+    #[tokio::test]
+    async fn test_strip_adds_llvm_tools_for_elf_and_macho_targets() {
+        let project_model = project_fixture!({
+            "name": "foobar",
+            "version": "0.1.0",
+        });
+        let build_specs = |subdir, strip| {
+            let project_model = project_model.clone();
+            async move {
+                let generated = ZigGenerator::default()
+                    .generate_recipe(
+                        &project_model,
+                        &ZigBackendConfig {
+                            strip,
+                            ..Default::default()
+                        },
+                        PathBuf::from("."),
+                        subdir,
+                        None,
+                        &HashSet::new(),
+                        vec![],
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("Failed to generate recipe");
+                let script = script_content(&generated);
+                let specs = generated
+                    .recipe
+                    .requirements
+                    .build
+                    .iter()
+                    .filter_map(|item| item.as_value().and_then(|v| v.as_concrete()))
+                    .map(|spec| spec.0.to_string())
+                    .collect::<Vec<String>>();
+                (specs, script)
+            }
+        };
+        let (specs, script) = build_specs(Subdir::Linux64, Some(true)).await;
+        assert!(specs.contains(&"llvm-tools".to_string()), "{specs:?}");
+        assert!(script.contains("llvm-strip --strip-debug \"$f\""));
+        let (specs, script) = build_specs(Subdir::OsxArm64, Some(true)).await;
+        assert!(specs.contains(&"llvm-tools".to_string()), "{specs:?}");
+        assert!(script.contains("cffaedfe"));
+        let (specs, script) = build_specs(Subdir::Win64, Some(true)).await;
+        assert!(!specs.contains(&"llvm-tools".to_string()), "{specs:?}");
+        assert!(script.contains("-iname '*.pdb'"));
+        assert!(!script.contains("llvm-strip"));
+        let (specs, script) = build_specs(Subdir::Linux64, None).await;
+        assert!(!specs.contains(&"llvm-tools".to_string()), "{specs:?}");
+        assert!(!script.contains("strip"));
+    }
+
+    #[tokio::test]
+    async fn test_system_package_dir_passes_system_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::create_dir(dir.path().join("zig-vendor")).unwrap();
+        let project_model = project_fixture!({
+            "name": "foobar",
+            "version": "0.1.0",
+        });
+        let config = ZigBackendConfig {
+            system_package_dir: Some("zig-vendor".to_string()),
+            extra_args: vec!["-Dlast=1".to_string()],
+            ..Default::default()
+        };
+        let generated_recipe = ZigGenerator::default()
+            .generate_recipe(
+                &project_model,
+                &config,
+                dir.path().to_path_buf(),
+                Subdir::Linux64,
+                None,
+                &HashSet::new(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to generate recipe");
+        let content = script_content(&generated_recipe);
+        let flag = format!(r#"--system "{}""#, dir.path().join("zig-vendor").display());
+        assert!(content.contains(&flag), "{content}");
+        // ZIG_LOCAL_PKG_DIR would override the --system directory.
+        assert!(!content.contains("ZIG_LOCAL_PKG_DIR"), "{content}");
+        // Derived flags first, user extra-args last.
+        assert!(content.find(&flag).unwrap() < content.find("-Dlast=1").unwrap());
+
+        let globs = ZigGenerator::default()
+            .extract_input_globs_from_build(&config, dir.path(), false)
+            .unwrap();
+        assert!(globs.contains(&"zig-vendor/**".to_string()), "{globs:?}");
+
+        // A missing directory is a clear error, not a zig fetch failure later.
+        let missing = ZigBackendConfig {
+            system_package_dir: Some("nope".to_string()),
+            ..Default::default()
+        };
+        let Err(err) = ZigGenerator::default()
+            .generate_recipe(
+                &project_model,
+                &missing,
+                dir.path().to_path_buf(),
+                Subdir::Linux64,
+                None,
+                &HashSet::new(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+        else {
+            panic!("a missing system-package-dir must be an error");
+        };
+        assert!(err.to_string().contains("system-package-dir"), "{err}");
     }
 }

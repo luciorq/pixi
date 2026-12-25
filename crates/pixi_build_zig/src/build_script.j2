@@ -43,28 +43,74 @@ SET "{{ key }}={{ value }}"
 {%- if export_pkg_dir %}
 {{ export("ZIG_LOCAL_PKG_DIR", env("SRC_DIR") ~ ("/" if is_bash else "\\") ~ ".zig-pkg") }}
 {%- endif %}
+{%- if source_date_epoch %}
+{{ export("SOURCE_DATE_EPOCH", source_date_epoch) }}
+{%- endif %}
+{%- if unset_zig_libcxx %}
+{% if is_bash %}unset ZIG_LIBCXX{% else %}SET "ZIG_LIBCXX="{% endif %}
+{%- endif %}
+{#- zig cc differs from a plain cc in three defaults: DWARF at -O1+ without
+    -g, UBSan traps without -O, and -Werror=date-time at -O1+. The prefix
+    restores cc behaviour; flags the build passes come later and win. -#}
+{%- set cc_defaults = " -g0 -fno-sanitize=undefined -Wno-error=date-time" %}
 {% if cc_flags is not none %}
-{{ export("CC", "zig cc" ~ cc_flags) }}
-{{ export("CXX", "zig c++" ~ cc_flags) }}
+{%- if is_bash %}
+{#- Wrappers instead of a plain "zig cc -target ..." so that a compiler query
+    (no input file) can use the triple without its glibc version. -#}
+mkdir -p "$SRC_DIR/.zig-cc"
+{%- for tool in ["cc", "c++"] %}
+cat > "$SRC_DIR/.zig-cc/{{ tool }}" <<'ZIG_CC_EOF'
+#!/bin/sh
+# pixi-build-zig: zig {{ tool }} for the build's subprocesses. A call with no
+# input file (-dumpversion, -v, -print-*, ...) drops the glibc version from
+# the triple: zig 0.17 hands it to clang, which rejects a versioned triple
+# (exit 1). Compiles, links and -E keep it.
+for a in "$@"; do
+  case "$a" in
+    -) exec zig {{ tool }}{{ cc_flags }}{{ cc_defaults }} "$@" ;;
+    -*) ;;
+    *) exec zig {{ tool }}{{ cc_flags }}{{ cc_defaults }} "$@" ;;
+  esac
+done
+exec zig {{ tool }}{{ cc_query_flags if cc_query_flags is not none else cc_flags }}{{ cc_defaults }} "$@"
+ZIG_CC_EOF
+chmod +x "$SRC_DIR/.zig-cc/{{ tool }}"
+{%- endfor %}
+{%- if "CC" not in user_env %}
+{{ export("CC", "$SRC_DIR/.zig-cc/cc") }}
+{%- endif %}
+{%- if "CXX" not in user_env %}
+{{ export("CXX", "$SRC_DIR/.zig-cc/c++") }}
+{%- endif %}
+{%- else %}
+{%- if "CC" not in user_env %}
+{{ export("CC", "zig cc" ~ cc_flags ~ cc_defaults) }}
+{%- endif %}
+{%- if "CXX" not in user_env %}
+{{ export("CXX", "zig c++" ~ cc_flags ~ cc_defaults) }}
+{%- endif %}
+{%- endif %}
+{#- A variable the user sets through `env` wins over the backend's value. #}
+{%- if export_archiver %}
+{%- if "AR" not in user_env %}
 {{ export("AR", "zig ar") }}
+{%- endif %}
+{%- if "RANLIB" not in user_env %}
 {{ export("RANLIB", "zig ranlib") }}
+{%- endif %}
+{%- endif %}
+{%- if "CC_FOR_BUILD" not in user_env %}
 {{ export("CC_FOR_BUILD", "zig cc") }}
+{%- endif %}
+{%- if "CXX_FOR_BUILD" not in user_env %}
 {{ export("CXX_FOR_BUILD", "zig c++") }}
+{%- endif %}
 {% endif %}
 {%- if warn_shared_libcxx and is_bash %}
 
-{#- conda-forge's zig (macOS, ZIG_LIBCXX=shared, set by its activation
-    inside rattler-build) links a same-arch libc++ dylib found next to its
-    lib dir instead of the bundled static one (see the backend docs,
-    Limitations). The variable is checked at run time so an explicit
-    override in the backend's `env` config silences the warning. -#}
+{#- The user kept ZIG_LIBCXX through `env`; checked at run time. -#}
 if [ "${ZIG_LIBCXX:-}" = "shared" ]; then
-  for f in "$BUILD_PREFIX"/lib/libc++.1.dylib "$BUILD_PREFIX"/lib/libc++.dylib; do
-    if [ -e "$f" ]; then
-      echo "WARNING: shared libc++ found in the build prefix ($f) and ZIG_LIBCXX=shared: conda-forge's zig links it instead of its bundled static libc++, so C++ artifacts will depend on it at runtime without declaring it. Declare 'libcxx' as a host dependency, keep it out of build dependencies, or set ZIG_LIBCXX=static in the backend's env config." >&2
-      break
-    fi
-  done
+  echo "WARNING: ZIG_LIBCXX=shared: conda-forge's zig links C++ against @rpath/libc++.1.dylib without an LC_RPATH, so C++ artifacts need 'libcxx' as a run dependency and an rpath to it, or they abort at load. Remove ZIG_LIBCXX from the backend's env config to link zig's bundled static libc++." >&2
 fi
 {% endif %}
 {% if is_bash -%}
@@ -72,10 +118,46 @@ mkdir -p "{{ install_prefix }}"
 {%- else -%}
 if not exist "{{ install_prefix }}" mkdir "{{ install_prefix }}"
 {%- endif %}
+{%- if strip %}
+{#- The stamp marks what exists before the build; everything the build
+    installs has a newer change time. zig's install step keeps the cached
+    artifact's mtime, so only ctime identifies new files. The pause covers
+    filesystems with one-second timestamps. cmd keeps a list of the .pdb
+    files instead. #}
+{%- if is_bash %}
+: > "$SRC_DIR/.zig-strip-stamp"
+sleep 1
+{%- else %}
+dir /s /b "{{ install_prefix }}\*.pdb" > "%SRC_DIR%\.zig-pdb-before.txt" 2>nul
+{%- endif %}
+{%- endif %}
 {# Paths and args are quoted for the script's shell (pixi #7654):
     `quote_literal` passes the source path as written, `quote_arg` keeps
     `$VAR`/`%VAR%` references in extra-args expanding. -#}
-zig build --build-file {{ (source_dir ~ ("/" if is_bash else "\\") ~ "build.zig") | quote_literal }} --prefix "{{ install_prefix }}" --search-prefix "{{ install_prefix }}"{% for flag in verbosity_flags %} {{ flag }}{% endfor %}{% for arg in args %} {{ arg | quote_arg }}{% endfor %}
+zig build --build-file {{ (source_dir ~ ("/" if is_bash else "\\") ~ "build.zig") | quote_literal }} --prefix "{{ install_prefix }}" --search-prefix "{{ install_prefix }}"{% for flag in verbosity_flags %} {{ flag }}{% endfor %}{% if system_package_dir %} --system {{ system_package_dir | quote_literal }}{% endif %}{% for arg in args %} {{ arg | quote_arg }}{% endfor %}
 {%- if not is_bash %}
 if errorlevel 1 exit 1
+{%- endif %}
+{%- if strip %}
+{%- if host_is_windows %}
+{#- zig writes a .pdb next to every exe/dll, even at -g0. #}
+{%- if is_bash %}
+find "{{ install_prefix }}" -type f -iname '*.pdb' -cnewer "$SRC_DIR/.zig-strip-stamp" -print -delete
+{%- else %}
+for /f "delims=" %%f in ('dir /s /b "{{ install_prefix }}\*.pdb" 2^>nul') do (
+  findstr /x /l /c:"%%f" "%SRC_DIR%\.zig-pdb-before.txt" >nul || del "%%f"
+)
+{%- endif %}
+{%- else %}
+{#- ELF, Mach-O and ar archives, by magic number. Fat Mach-O shares
+    cafebabe with Java class files; its next word is the (small) arch
+    count, where a class file has its version (major >= 45). #}
+find "{{ install_prefix }}" -type f -cnewer "$SRC_DIR/.zig-strip-stamp" | while IFS= read -r f; do
+  case "$(od -An -tx1 -N8 "$f" | tr -d ' \n')" in
+    7f454c46*|cffaedfe*|cefaedfe*|213c6172*|cafebabe0000000[1-9a-f]|cafebabe0000001[0-9a-f])
+      echo "llvm-strip --strip-debug $f"
+      llvm-strip --strip-debug "$f" || exit 1 ;;
+  esac
+done || exit 1
+{%- endif %}
 {%- endif %}

@@ -36,5 +36,6 @@ requirements:
     - zig
   run:
     - boltons
+    - __glibc >=2.28
 about: {}
 extra: {}

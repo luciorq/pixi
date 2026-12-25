@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use miette::Diagnostic;
 use pixi_build_backend::generated_recipe::MetadataProvider;
-use rattler_conda_types::VersionWithSource;
+use rattler_conda_types::{ParseStrictness, VersionWithSource};
 use thiserror::Error;
 
 #[derive(Debug, Error, Diagnostic)]
@@ -211,8 +211,10 @@ impl MetadataProvider for ZonMetadataProvider {
         let path = self.zon_path.clone();
         match &self.metadata()?.version {
             None => Ok(None),
-            Some(raw) => raw
-                .parse()
+            // Lenient like the other backends: zig versions are semver, and
+            // strict parsing (rattler_conda_types 0.61) rejects the `-` of a
+            // prerelease (`0.1.0-dev.3` reads as `0.1.0_dev.3`).
+            Some(raw) => VersionWithSource::from_str(raw, ParseStrictness::Lenient)
                 .map(Some)
                 .map_err(|source| ZonError::InvalidVersion {
                     path,
@@ -311,6 +313,24 @@ mod tests {
         let mut ignoring = ZonMetadataProvider::new(dir.path(), true);
         assert_eq!(ignoring.name().unwrap(), None);
         assert!(ignoring.input_globs().is_empty());
+    }
+
+    #[test]
+    fn test_semver_prerelease_version_reads_leniently() {
+        // zig versions are semver; rattler_conda_types 0.61 rejects `-` in
+        // strict mode, so the backend reads them leniently like the other
+        // backends (`-` becomes `_`).
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(
+            dir.path().join("build.zig.zon"),
+            r#".{ .name = .pkg, .version = "0.1.0-dev.3" }"#,
+        )
+        .unwrap();
+        let mut provider = ZonMetadataProvider::new(dir.path(), false);
+        assert_eq!(
+            provider.version().unwrap().unwrap().to_string(),
+            "0.1.0_dev.3"
+        );
     }
 
     #[test]
