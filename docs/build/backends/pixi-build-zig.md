@@ -38,7 +38,8 @@ The backend automatically generates conda packages from Zig projects by:
   (every command zig runs)
 - **Zig C toolchain everywhere**: exports `CC`/`CXX` (wrappers around
   `zig cc`/`zig c++` on unix build machines), `AR="zig ar"` and
-  `RANLIB="zig ranlib"` (not on macOS build machines) so build steps that
+  `RANLIB="zig ranlib"` (`llvm-ar`/`llvm-ranlib` or the system `ar` on
+  macOS build machines) so build steps that
   spawn external tools compile and link with zig for the same target; see
   `export-c-toolchain`
 - **Controlled caches**: keeps `ZIG_LOCAL_CACHE_DIR` inside the work
@@ -319,9 +320,22 @@ On unix build machines `CC` and `CXX` are small generated wrappers
   `-O` is given, and turns `__DATE__`/`__TIME__` into errors at `-O1`+.
   Flags the build passes come later and win.
 
-`AR`/`RANLIB` are not exported when the build machine is macOS:
-conda-forge's macOS zig cannot create archives (`zig ar rcs` fails with
-"unable to open", zig 0.17.1), so the build's own `ar` is used there.
+On macOS build machines `AR`/`RANLIB` are not `zig ar`: conda-forge's
+macOS zig cannot create an archive (`zig ar rcs` fails with "unable to open
+'<archive>': No such file or directory"; the official ziglang.org build
+works; zig 0.17.1 build 1). What is exported instead depends on the target:
+
+- macOS targets: nothing; the system's (Apple's) `ar` and `ranlib` handle
+  Mach-O objects;
+- linux and Windows targets: `AR=llvm-ar` and `RANLIB=llvm-ranlib`, and
+  `llvm-tools` joins the build requirements (unless `env` sets both).
+  Apple's `ranlib` indexes only Mach-O members, so the linker would not
+  find any symbol in an archive of ELF or COFF objects.
+
+If a `build.zig` runs such tools itself (`addSystemCommand`), pass
+`$CC`/`$AR` and the target as arguments rather than reading them inside
+the command: zig caches a command's output by its arguments, not by its
+environment, so a build for another target could reuse the wrong archive.
 Reading stdin without `-x` (`echo | $CC -E -dM -`) fails in zig 0.17.1 with
 or without a glibc version (`unsupported option '-mcpu='`); pass `-x c`.
 Any of these variables set through `env` keeps the user's value.

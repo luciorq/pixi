@@ -6,7 +6,7 @@ mod config;
 mod metadata;
 mod target;
 
-use build_script::BuildScriptContext;
+use build_script::{Archiver, BuildScriptContext};
 use config::ZigBackendConfig;
 use metadata::ZonMetadataProvider;
 use miette::{Context, IntoDiagnostic};
@@ -50,7 +50,8 @@ fn zig_verbosity_flags(flag: Option<&str>) -> Vec<&'static str> {
 /// through `env`.
 const FIXED_SOURCE_DATE_EPOCH: &str = "1700000000";
 
-/// The package that provides `llvm-strip` for the `strip` option.
+/// The package that provides `llvm-strip` for the `strip` option and
+/// `llvm-ar` for linux/Windows targets built on a mac.
 const STRIP_TOOL_PACKAGE: &str = "llvm-tools";
 
 /// Whether `strip` applies to a target at all: linux and macOS (ELF/Mach-O,
@@ -75,6 +76,41 @@ fn needs_strip_tool(host_platform: Subdir, build_platform: Subdir) -> miette::Re
         );
     }
     Ok(true)
+}
+
+/// The archiver exported as `AR`/`RANLIB` (measured on zig 0.17.1 build 1,
+/// osx-64 machine):
+/// - conda-forge's macOS `zig ar` cannot create an archive ("unable to open
+///   '<archive>': No such file or directory"; updating an existing one
+///   works, the official ziglang.org build works), so macOS build machines
+///   never get `zig ar`;
+/// - Apple's `ar`/`ranlib` index only Mach-O members, and zig's linkers
+///   then report undefined symbols for ELF and COFF archives, so linux and
+///   Windows targets built on a mac get `llvm-ar` from `llvm-tools`;
+/// - native macOS builds keep Apple's `ar` (PATH), which works.
+fn archiver_for(host_platform: Subdir, build_platform: Subdir) -> Option<Archiver> {
+    match (build_platform.is_osx(), host_platform.is_osx()) {
+        (false, _) => Some(Archiver::Zig),
+        (true, false) => Some(Archiver::Llvm),
+        (true, true) => None,
+    }
+}
+
+/// Whether `llvm-tools` joins the build requirements: for `strip` on linux
+/// and macOS targets, and for `llvm-ar` (see [`archiver_for`]) when the C
+/// toolchain is exported and `env` does not set both `AR` and `RANLIB`.
+fn needs_llvm_tools(
+    host_platform: Subdir,
+    build_platform: Subdir,
+    config: &ZigBackendConfig,
+) -> miette::Result<bool> {
+    let strip = config.strip.unwrap_or(false)
+        && strip_applies(host_platform)
+        && needs_strip_tool(host_platform, build_platform)?;
+    let llvm_ar = config.export_c_toolchain.unwrap_or(true)
+        && archiver_for(host_platform, build_platform) == Some(Archiver::Llvm)
+        && !(config.env.contains_key("AR") && config.env.contains_key("RANLIB"));
+    Ok(strip || llvm_ar)
 }
 
 /// Whether the build script probes for a shared libc++ that conda-forge's
@@ -154,12 +190,13 @@ impl GenerateRecipe for ZigGenerator {
             .build
             .push(Item::Value(Value::new_concrete(toolchain_spec, None)));
 
+        // AR/RANLIB come with the exported C toolchain.
+        let export_c_toolchain = config.export_c_toolchain.unwrap_or(true);
+        let archiver = archiver_for(host_platform, build_subdir()).filter(|_| export_c_toolchain);
         // `strip`: llvm-strip runs on the build machine for ELF/Mach-O
-        // targets; Windows targets only lose their .pdb files. The cmd.exe
-        // script has no file-type detection, so a non-Windows target built
-        // on a Windows machine cannot be stripped.
+        // targets; Windows targets only lose their .pdb files.
         let strip = config.strip.unwrap_or(false) && strip_applies(host_platform);
-        if strip && needs_strip_tool(host_platform, build_subdir())? {
+        if needs_llvm_tools(host_platform, build_subdir(), config)? {
             let spec: SerializableMatchSpec = STRIP_TOOL_PACKAGE.parse().into_diagnostic()?;
             requirements
                 .build
@@ -198,7 +235,7 @@ impl GenerateRecipe for ZigGenerator {
 
         // Export the zig-based C toolchain for everything the build spawns,
         // unless the user opted out.
-        let (cc_flags, cc_query_flags) = if config.export_c_toolchain.unwrap_or(true) {
+        let (cc_flags, cc_query_flags) = if export_c_toolchain {
             (
                 Some(target::zig_cc_flags(host_platform, config)?),
                 Some(target::zig_cc_query_flags(host_platform, config)?),
@@ -212,7 +249,7 @@ impl GenerateRecipe for ZigGenerator {
             args,
             cc_flags,
             cc_query_flags,
-            export_archiver: !build_subdir().is_osx(),
+            archiver,
             unset_zig_libcxx: !config.env.contains_key("ZIG_LIBCXX"),
             is_bash: !build_subdir().is_windows(),
             host_is_windows: host_platform.is_windows(),
@@ -1316,5 +1353,52 @@ mod tests {
             panic!("a missing system-package-dir must be an error");
         };
         assert!(err.to_string().contains("system-package-dir"), "{err}");
+    }
+
+    #[test]
+    fn test_archiver_follows_build_machine_and_target() {
+        use Subdir::*;
+        // Non-mac machines: zig ar for every target.
+        for host in [Linux64, LinuxAarch64, Osx64, OsxArm64, Win64] {
+            assert_eq!(archiver_for(host, Linux64), Some(Archiver::Zig));
+            assert_eq!(archiver_for(host, Win64), Some(Archiver::Zig));
+        }
+        // Mac machine: Apple ar (none exported) for macOS, llvm-ar otherwise.
+        assert_eq!(archiver_for(OsxArm64, OsxArm64), None);
+        assert_eq!(archiver_for(Osx64, OsxArm64), None);
+        assert_eq!(archiver_for(Linux64, OsxArm64), Some(Archiver::Llvm));
+        assert_eq!(archiver_for(Win64, Osx64), Some(Archiver::Llvm));
+    }
+
+    #[test]
+    fn test_llvm_tools_for_llvm_ar_and_strip() {
+        use Subdir::*;
+        let cfg = |strip: bool, export: bool, env: &[&str]| ZigBackendConfig {
+            strip: Some(strip),
+            export_c_toolchain: Some(export),
+            env: env
+                .iter()
+                .map(|k| (k.to_string(), "x".to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let plain = cfg(false, true, &[]);
+        // llvm-ar: only mac machine -> linux/Windows target.
+        assert!(needs_llvm_tools(Linux64, OsxArm64, &plain).unwrap());
+        assert!(needs_llvm_tools(Win64, Osx64, &plain).unwrap());
+        assert!(!needs_llvm_tools(OsxArm64, OsxArm64, &plain).unwrap());
+        assert!(!needs_llvm_tools(Linux64, Linux64, &plain).unwrap());
+        assert!(!needs_llvm_tools(Win64, Linux64, &plain).unwrap());
+        // ...not without the exported C toolchain, nor when env sets both.
+        assert!(!needs_llvm_tools(Linux64, OsxArm64, &cfg(false, false, &[])).unwrap());
+        assert!(
+            !needs_llvm_tools(Linux64, OsxArm64, &cfg(false, true, &["AR", "RANLIB"])).unwrap()
+        );
+        assert!(needs_llvm_tools(Linux64, OsxArm64, &cfg(false, true, &["AR"])).unwrap());
+        // strip: linux/macOS targets on any non-Windows machine.
+        assert!(needs_llvm_tools(Linux64, Linux64, &cfg(true, true, &[])).unwrap());
+        assert!(needs_llvm_tools(OsxArm64, OsxArm64, &cfg(true, false, &[])).unwrap());
+        assert!(!needs_llvm_tools(Win64, Linux64, &cfg(true, true, &[])).unwrap());
+        assert!(needs_llvm_tools(Linux64, Win64, &cfg(true, true, &[])).is_err());
     }
 }

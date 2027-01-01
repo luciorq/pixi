@@ -91,12 +91,13 @@ chmod +x "$SRC_DIR/.zig-cc/{{ tool }}"
 {%- endif %}
 {%- endif %}
 {#- A variable the user sets through `env` wins over the backend's value. #}
-{%- if export_archiver %}
+{%- if archiver %}
+{%- set ar_prefix = "zig " if archiver == "zig" else "llvm-" %}
 {%- if "AR" not in user_env %}
-{{ export("AR", "zig ar") }}
+{{ export("AR", ar_prefix ~ "ar") }}
 {%- endif %}
 {%- if "RANLIB" not in user_env %}
-{{ export("RANLIB", "zig ranlib") }}
+{{ export("RANLIB", ar_prefix ~ "ranlib") }}
 {%- endif %}
 {%- endif %}
 {%- if "CC_FOR_BUILD" not in user_env %}

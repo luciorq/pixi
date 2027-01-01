@@ -2,6 +2,16 @@ use minijinja::Environment;
 use pixi_build_backend::shell_quote::Shell;
 use serde::Serialize;
 
+/// The `AR`/`RANLIB` pair the build script exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Archiver {
+    /// `zig ar`/`zig ranlib`.
+    Zig,
+    /// `llvm-ar`/`llvm-ranlib` from `llvm-tools`.
+    Llvm,
+}
+
 #[derive(Serialize)]
 pub struct BuildScriptContext {
     /// The directory containing `build.zig`.
@@ -12,7 +22,7 @@ pub struct BuildScriptContext {
     pub args: Vec<String>,
 
     /// When set, `CC`/`CXX` (wrappers on bash), `AR`/`RANLIB` (see
-    /// `export_archiver`) and untargeted `CC_FOR_BUILD`/`CXX_FOR_BUILD` are
+    /// `archiver`) and untargeted `CC_FOR_BUILD`/`CXX_FOR_BUILD` are
     /// exported pointing at zig's C toolchain, except variables named in
     /// `user_env`. Holds the clang-style target flags for `zig cc`, e.g.
     /// `" -target x86_64-linux-gnu.2.28 -mcpu=baseline"`; may be empty for a
@@ -25,10 +35,9 @@ pub struct BuildScriptContext {
     /// `target::zig_cc_query_flags`.
     pub cc_query_flags: Option<String>,
 
-    /// Export `AR`/`RANLIB` as `zig ar`/`zig ranlib`. False when the build
-    /// machine is macOS: conda-forge's macOS zig cannot create an archive
-    /// (`zig ar rcs` fails with "unable to open", measured on zig 0.17.1).
-    pub export_archiver: bool,
+    /// The archiver exported as `AR`/`RANLIB`, see [`Archiver`]; `None`
+    /// exports neither.
+    pub archiver: Option<Archiver>,
 
     /// Unset `ZIG_LIBCXX` (false when the user sets it through `env`).
     /// conda-forge's zig activation sets `ZIG_LIBCXX=shared` inside
@@ -143,7 +152,7 @@ mod test {
                 .as_ref()
                 .map(|flags| flags.replace("-linux-gnu.2.28", "-linux-gnu")),
             cc_flags,
-            export_archiver: true,
+            archiver: Some(super::Archiver::Zig),
             unset_zig_libcxx: true,
             is_bash,
             host_is_windows,
@@ -292,7 +301,7 @@ mod test {
             args: vec![],
             cc_flags: None,
             cc_query_flags: None,
-            export_archiver: true,
+            archiver: Some(super::Archiver::Zig),
             unset_zig_libcxx: false,
             is_bash: true,
             host_is_windows: false,
@@ -322,7 +331,7 @@ mod test {
             args: vec![],
             cc_flags: None,
             cc_query_flags: None,
-            export_archiver: true,
+            archiver: Some(super::Archiver::Zig),
             unset_zig_libcxx: false,
             is_bash: true,
             host_is_windows: false,
@@ -361,7 +370,7 @@ mod test {
                 args: vec!["-Dname=a b".to_string(), "-Dprefix=$PREFIX".to_string()],
                 cc_flags: None,
                 cc_query_flags: None,
-                export_archiver: true,
+                archiver: Some(super::Archiver::Zig),
                 unset_zig_libcxx: false,
                 is_bash,
                 host_is_windows: !is_bash,
@@ -409,7 +418,7 @@ mod test {
                 args: vec!["-Dfoo=bar".to_string()],
                 cc_flags: None,
                 cc_query_flags: None,
-                export_archiver: true,
+                archiver: Some(super::Archiver::Zig),
                 unset_zig_libcxx: false,
                 is_bash: true,
                 host_is_windows: false,
@@ -441,7 +450,7 @@ mod test {
             args: vec!["-Dx=a\nb".to_string()],
             cc_flags: None,
             cc_query_flags: None,
-            export_archiver: true,
+            archiver: Some(super::Archiver::Zig),
             unset_zig_libcxx: false,
             is_bash: false,
             host_is_windows: true,
@@ -467,7 +476,7 @@ mod test {
                 args: vec![],
                 cc_flags: None,
                 cc_query_flags: None,
-                export_archiver: true,
+                archiver: Some(super::Archiver::Zig),
                 unset_zig_libcxx: false,
                 is_bash,
                 host_is_windows: !is_bash,
@@ -504,7 +513,7 @@ mod test {
                 args: vec![],
                 cc_flags: None,
                 cc_query_flags: None,
-                export_archiver: true,
+                archiver: Some(super::Archiver::Zig),
                 unset_zig_libcxx: false,
                 is_bash,
                 host_is_windows: !is_bash,
@@ -546,7 +555,7 @@ mod test {
                 args: vec![],
                 cc_flags: None,
                 cc_query_flags: None,
-                export_archiver: true,
+                archiver: Some(super::Archiver::Zig),
                 unset_zig_libcxx: false,
                 is_bash,
                 host_is_windows,
@@ -597,5 +606,47 @@ mod test {
           findstr /x /l /c:"%%f" "%SRC_DIR%\.zig-pdb-before.txt" >nul || del "%%f"
         )
         "#);
+    }
+
+    #[test]
+    fn test_build_script_archiver() {
+        let render = |archiver: Option<super::Archiver>, user_env: Vec<String>| {
+            super::BuildScriptContext {
+                source_dir: String::from("src"),
+                args: vec![],
+                cc_flags: Some(String::from(" -target x86_64-linux-gnu.2.28")),
+                cc_query_flags: Some(String::from(" -target x86_64-linux-gnu")),
+                archiver,
+                unset_zig_libcxx: false,
+                is_bash: true,
+                host_is_windows: false,
+                export_global_cache: false,
+                export_local_cache: false,
+                export_pkg_dir: false,
+                source_date_epoch: None,
+                shared_global_cache_dir: None,
+                warn_shared_libcxx: false,
+                verbosity_flags: vec![],
+                strip: false,
+                user_env,
+                system_package_dir: None,
+            }
+            .render()
+            .unwrap()
+        };
+        let zig = render(Some(super::Archiver::Zig), vec![]);
+        assert!(
+            zig.contains(r#"export AR="zig ar""#) && zig.contains(r#"export RANLIB="zig ranlib""#)
+        );
+        let llvm = render(Some(super::Archiver::Llvm), vec![]);
+        assert!(llvm.contains(r#"export AR="llvm-ar""#), "{llvm}");
+        assert!(llvm.contains(r#"export RANLIB="llvm-ranlib""#), "{llvm}");
+        let none = render(None, vec![]);
+        assert!(
+            !none.contains("AR=") && none.contains("export CC="),
+            "{none}"
+        );
+        let user = render(Some(super::Archiver::Llvm), vec!["AR".to_string()]);
+        assert!(!user.contains("export AR=") && user.contains(r#"export RANLIB="llvm-ranlib""#));
     }
 }
